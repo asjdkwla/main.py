@@ -1,0 +1,330 @@
+"""
+聊天路由（多步自主决策 Agent）
+- 基于 LangGraph 实现 Plan → Action → Observe → Generate 循环
+- 技能作为可加载的完整单元，不被封装为工具
+"""
+import json
+import logging
+from typing import TypedDict, Annotated, List, Optional, Literal
+from pathlib import Path
+
+from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File, Form
+from fastapi.responses import StreamingResponse
+from sqlalchemy.ext.asyncio import AsyncSession
+from pydantic import BaseModel, Field
+from langgraph.graph import StateGraph, END
+from langgraph.checkpoint.memory import MemorySaver
+from langchain_core.messages import BaseMessage, HumanMessage, AIMessage
+
+from app.dependencies import get_db
+from app.router.user import get_current_user
+from app.model.user import User
+from app.skills.skill_manager import SkillManager
+from app.rag.rag_service import (
+    generate_answer_stream,
+    stream_with_prompt,
+)
+from app.config.settings import settings
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter()
+
+class ChatRequest(BaseModel):
+    query: str = Field(..., min_length=1, description="用户问题")
+
+
+# ======================== Agent 状态定义 ========================
+class AgentState(TypedDict):
+    messages: Annotated[List[BaseMessage], "对话历史"]
+    user_id: int
+    user_query: str                         # 原始用户问题
+    next_action: str                        # 下一步动作：技能名 或 "answer" 或 "continue"
+    tool_outputs: List[str]                 # 技能执行收集到的上下文片段
+    final_answer: str
+    iteration: int                          # 当前迭代次数，防止死循环
+
+
+# ======================== 技能列表构建 ========================
+def get_available_skills_description(skill_mgr: SkillManager) -> str:
+    """从 SkillManager 获取所有技能的名称和描述，用于 Prompt"""
+    skills = skill_mgr.discover()
+    if not skills:
+        return "无可用技能。"
+    desc = "\n".join(
+        f"- {s['name']}: {s['description']}" for s in skills
+    )
+    return desc
+
+
+# ======================== 节点函数 ========================
+# 这些函数将被 LangGraph 图调用，需要接收 state 并返回更新后的 state
+
+async def plan_node(state: AgentState) -> dict:
+    """
+    Plan 节点：LLM 分析当前状态，决定下一步是调用哪个技能，还是直接回答。
+    输出 {'next_action': 'skill_name' 或 'answer'}
+    """
+    # 防止无限循环
+    if state.get("iteration", 0) >= 5:
+        return {"next_action": "answer", "iteration": state["iteration"] + 1}
+
+    skill_mgr = SkillManager(settings.SKILLS_ROOT)
+    skills_desc = get_available_skills_description(skill_mgr)
+
+    # 构建消息历史
+    history = "\n".join(
+        f"{'用户' if isinstance(m, HumanMessage) else 'AI'}: {m.content}" 
+        for m in state["messages"][-5:]  # 只取最近5轮，节省 token
+    )
+    collected_info = "\n".join(state.get("tool_outputs", [])) or "无"
+    
+    prompt = f"""你是一个智能助手，负责制定回答用户问题的计划。你可以使用以下技能来获取信息：
+
+{skills_desc}
+
+当前对话历史：
+{history}
+
+已收集的信息：
+{collected_info}
+
+用户最新问题：{state['user_query']}
+
+请决定下一步动作：
+- 如果需要调用某个技能获取更多信息，请输出该技能的名称（如 rag-retrieval、txt-qa 等）。
+- 如果信息已经足够回答用户问题，请输出 answer。
+只输出一个单词（技能名或 answer），不要解释。
+"""
+    # 调用 LLM 决策（使用轻量模型）
+    from dashscope import Generation
+    response = Generation.call(
+        model=getattr(settings, 'SKILL_SELECT_MODEL', 'qwen-turbo'),
+        prompt=prompt,
+        api_key=settings.ALIYUN_ACCESS_KEY_SECRET,
+        result_format='message',
+        max_tokens=10,
+        temperature=0.0,
+    )
+    next_action = response.output.choices[0].message.content.strip().lower()
+    logger.info(f"[Plan] 下一步动作: {next_action}")
+    
+    # 验证动作是否在技能列表中或为 answer
+    if next_action != "answer":
+        valid_skills = [s["name"] for s in skill_mgr.discover()]
+        if next_action not in valid_skills:
+            logger.warning(f"无效的技能名: {next_action}，强制使用 answer")
+            next_action = "answer"
+    
+    return {
+        "next_action": next_action,
+        "iteration": state.get("iteration", 0) + 1,
+        "messages": state["messages"] + [AIMessage(content=f"计划调用技能: {next_action}")]  # 记录思考过程（可选）
+    }
+
+
+async def action_node(state: AgentState) -> dict:
+    """
+    Action 节点：执行 next_action 指定的技能，获取原始信息，并存入 tool_outputs。
+    注意：这里不是生成最终回答，而是返回技能执行的中间结果（如检索到的文档内容）。
+    """
+    skill_name = state["next_action"]
+    user_id = state["user_id"]
+    query = state["user_query"]
+    skill_mgr = SkillManager(settings.SKILLS_ROOT)
+    output = ""
+    
+    # 根据技能名执行不同的逻辑，获取信息片段
+    if skill_name == "rag-retrieval":
+        # 执行检索，返回文档内容（不生成回答）
+        from app.rag.retrievers.retriever import retrieve
+        from app.rag.reorder_service import rerank
+        docs = await retrieve(query, user_id=user_id)
+        if docs:
+            docs = await rerank(query, docs)
+            output = "\n\n".join(doc.page_content for doc in docs)
+        else:
+            output = "未在知识库中找到相关文档。"
+    
+    elif skill_name in ("txt-qa", "pdf-qa"):
+        # 文件技能需要用户通过 /chat/file 接口上传文件，此处无法获取文件
+        output = f"技能 {skill_name} 需要用户上传文件，请提示用户使用文件上传功能。"
+    
+    else:
+        # 其他未知技能，尝试加载指令并让 LLM 自由发挥？但这里我们是信息收集阶段，暂不处理
+        output = f"技能 {skill_name} 尚未实现信息收集。"
+    
+    # 将技能执行结果添加到 tool_outputs
+    new_outputs = state.get("tool_outputs", []) + [f"[{skill_name}] {output}"]
+    
+    return {
+        "tool_outputs": new_outputs,
+        "next_action": "",  # 清空，由 observe 或 plan 重新决策
+    }
+
+
+async def observe_node(state: AgentState) -> dict:
+    """
+    Observe 节点：评估已收集的信息是否足以回答用户问题。
+    输出 'decision': 'answer' 或 'continue'。
+    """
+    collected_info = "\n".join(state.get("tool_outputs", []))
+    prompt = f"""你是一个评估助手。根据当前收集到的信息，判断是否足够回答用户问题。
+
+用户问题：{state['user_query']}
+
+已收集的信息：
+{collected_info}
+
+信息是否充足？请只输出一个单词：answer（充足）或 continue（不足，需要继续收集）。
+"""
+    from dashscope import Generation
+    response = Generation.call(
+        model=getattr(settings, 'SKILL_SELECT_MODEL', 'qwen-turbo'),
+        prompt=prompt,
+        api_key=settings.ALIYUN_ACCESS_KEY_SECRET,
+        result_format='message',
+        max_tokens=5,
+        temperature=0.0,
+    )
+    decision = response.output.choices[0].message.content.strip().lower()
+    if decision not in ("answer", "continue"):
+        decision = "answer"  # 默认为充足
+    
+    logger.info(f"[Observe] 信息充足? {decision}")
+    
+    # 如果决策是 answer，则设置 next_action 为 answer，否则留空让 plan 重新决策
+    return {
+        "next_action": "answer" if decision == "answer" else "",
+    }
+
+
+async def generate_node(state: AgentState) -> dict:
+    """
+    Generate 节点：基于所有收集到的信息，流式生成最终回答。
+    这里不直接在节点内流式输出，而是将回答写入 final_answer，由路由层获取。
+    """
+    user_query = state["user_query"]
+    collected_info = "\n".join(state.get("tool_outputs", []))
+    
+    prompt = f"""你是一个智能助手，请根据以下收集到的信息回答用户问题。
+如果信息不足，请如实说明。
+
+已收集的信息：
+{collected_info}
+
+用户问题：{user_query}
+
+回答（中文）："""
+    
+    # 调用通用流式生成，将结果聚合为完整回答（后续可以改为流式返回）
+    answer_parts = []
+    async for token in stream_with_prompt(prompt):
+        answer_parts.append(token)
+    
+    final_answer = "".join(answer_parts)
+    return {"final_answer": final_answer}
+
+
+# ======================== 构建 LangGraph 图 ========================
+def build_agent_graph():
+    workflow = StateGraph(AgentState)
+
+    # 添加节点
+    workflow.add_node("plan", plan_node)
+    workflow.add_node("action", action_node)
+    workflow.add_node("observe", observe_node)
+    workflow.add_node("generate", generate_node)
+
+    # 设置入口
+    workflow.set_entry_point("plan")
+
+    # 条件边：plan 决定去 action 还是 generate
+    def plan_router(state: AgentState) -> Literal["action", "generate"]:
+        if state["next_action"] == "answer":
+            return "generate"
+        else:
+            return "action"
+
+    workflow.add_conditional_edges("plan", plan_router, {"action": "action", "generate": "generate"})
+
+    # action 后：如果技能执行返回了 answer（如某些技能可以直接回答），去 generate；否则去 observe
+    def action_router(state: AgentState) -> Literal["generate", "observe"]:
+        # 简单判断：如果 next_action 已设为 answer，则去 generate
+        if state.get("next_action") == "answer":
+            return "generate"
+        return "observe"
+
+    workflow.add_conditional_edges("action", action_router, {"generate": "generate", "observe": "observe"})
+
+    # observe 后：如果 decision 是 answer，去 generate；否则回 plan
+    def observe_router(state: AgentState) -> Literal["generate", "plan"]:
+        if state["next_action"] == "answer":
+            return "generate"
+        return "plan"
+
+    workflow.add_conditional_edges("observe", observe_router, {"generate": "generate", "plan": "plan"})
+
+    # generate 后结束
+    workflow.add_edge("generate", END)
+
+    # 编译（使用内存检查点以支持多轮）
+    checkpointer = MemorySaver()
+    return workflow.compile(checkpointer=checkpointer)
+
+
+# ======================== 统一对话接口 ========================
+@router.post("/stream")
+async def chat_stream(
+    request: ChatRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    多步自主决策对话接口
+    """
+    query = request.query.strip()
+    if not query:
+        raise HTTPException(status_code=400, detail="问题不能为空")
+
+    # 初始化状态（每次请求为独立线程）
+    state = {
+        "messages": [HumanMessage(content=query)],
+        "user_id": current_user.id,
+        "user_query": query,
+        "next_action": "",
+        "tool_outputs": [],
+        "final_answer": "",
+        "iteration": 0,
+    }
+
+    # 每次请求创建新的图实例（或使用全局图，但需要保证线程安全）
+    graph = build_agent_graph()
+    config = {"configurable": {"thread_id": f"user_{current_user.id}"}}  # 多轮对话可用相同 thread_id
+
+    async def event_generator():
+        try:
+            # 使用 astream 流式执行图，可以获取中间节点输出（可选，这里简化直接用 ainvoke）
+            # 为了支持流式显示最终答案，我们需要在 generate 节点执行时逐步输出 token。
+            # 但 LangGraph 的 ainvoke 是聚合的。我们可以修改 generate 节点不使用内部聚合，而直接流式输出到 AsyncIterator。
+            # 这里采用折中：先运行图获得 final_answer，再流式发送。
+            # 更优方案是使用 astream_events，但可能会复杂。
+            result = await graph.ainvoke(state, config)
+            final_answer = result.get("final_answer", "抱歉，未能生成回答。")
+            
+            # 将聚合的答案分 token 发送（简单模拟流式）
+            for char in final_answer:
+                yield f"data: {json.dumps({'token': char})}\n\n"
+            yield "data: [DONE]\n\n"
+        except Exception as e:
+            yield f"data: {json.dumps({'error': str(e)})}\n\n"
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "Connection": "keep-alive"},
+    )
+
+
+# ======================== 文件问答接口保留（略作调整） ========================
+# 文件问答接口基本保持不变，但也可以集成到上述循环中（未来再做）。
